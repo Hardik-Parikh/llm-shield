@@ -1,0 +1,6 @@
+# Merge order: baseline is listed first for readability but is always
+# applied LAST as an overlay regardless of position (05-POLICY-ENGINE.md §5).
+policy_set:
+  - baseline.yaml
+  - packs/owasp.yaml
+  - guardrails.yaml

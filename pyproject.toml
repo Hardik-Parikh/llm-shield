@@ -1,0 +1,40 @@
+[project]
+name = "llmshield"
+version = "0.1.0"
+description = "Zero-code-change LLM governance gateway"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+  "httpx>=0.27",
+  "pydantic>=2.6",
+  "pyyaml>=6.0",
+  "bcrypt>=4.1",
+  "pyjwt>=2.8",
+  "cryptography>=42.0",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary,pool]>=3.1"]
+ner      = ["presidio-analyzer", "spacy"]
+dev      = ["pytest>=8.0", "pytest-asyncio>=0.23", "anyio>=4.0", "ruff>=0.4", "mypy>=1.9"]
+
+[project.scripts]
+llmshield-proxy  = "llmshield.proxy.cli:main"
+llmshield-portal = "llmshield.portal.cli:main"
+llmshield-policy = "llmshield.engine.policy.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llmshield"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

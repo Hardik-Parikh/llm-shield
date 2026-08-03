@@ -1,0 +1,40 @@
+# The customer-facing deliverable — the shipped defaults a team starts from
+# and can extend (05-POLICY-ENGINE.md §1). Composed after the packs and
+# before the baseline overlay in policy_set.yaml.
+schema_version: "1.0"
+kind: policy
+id: guardrails
+name: Guardrails defaults
+description: Shipped defaults for tool classes and PII handling.
+
+settings:
+  pii:
+    entities:
+      credit_card: { action: tokenize }
+      ssn:         { action: block }
+      email:       { action: tokenize }
+      person_name: { action: tokenize }
+    rehydrate_on_egress: true
+  # The team owns the taxonomy (which documents exist, who reads them);
+  # the baseline owns the posture (on_unknown_role, action) — 05 §7.3.
+  documents:
+    classifications:
+      restricted:   ["hr/*", "*salary*", "legal/privileged/*"]
+      confidential: ["finance/*", "board/*"]
+    access:
+      restricted:   [hr_admin, legal_counsel]
+      confidential: [finance, exec, hr_admin]
+
+tools:
+  default_class: unknown
+  classes:
+    read:            { action: allow }
+    write:           { action: allow }
+    destructive:     { action: hold, hitl_timeout: { seconds: 300, default: deny } }
+    external_egress: { action: hold, approved_domains: ["example.com", "api.partner.io"] }
+    unknown:         { action: deny }
+  registry:
+    read_customer_db: { class: read, tags: [customer_data] }
+    read_hr_docs:      { class: read }
+    send_email:       { class: external_egress }
+    delete_record:    { class: destructive }

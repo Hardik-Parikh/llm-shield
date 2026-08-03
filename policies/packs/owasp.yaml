@@ -1,0 +1,63 @@
+# OWASP LLM Top 10, per 05-POLICY-ENGINE.md §9. LLM01/LLM02/LLM10 are already
+# enforced deterministically by the baseline; this pack's job is to TAG them
+# for compliance reporting and add the items the baseline doesn't cover.
+#
+# LLM03 (training data poisoning) and LLM09 (overreliance) are deliberately
+# absent: they are process controls with no runtime check, and inventing one
+# would be less credible than saying so.
+#
+# The tool_gate rules below plug into the class gate / document access
+# enforcement that ships in M4 — they are valid, compiled config now, just
+# not yet reachable until the tool-gate stage is wired into the evaluator.
+schema_version: "1.0"
+kind: pack
+id: owasp
+name: OWASP LLM Top 10
+description: Compliance tagging for the OWASP LLM Top 10, layered over the baseline's enforcement.
+
+rules:
+  - id: owasp-llm06-pii-egress-redact
+    name: Redact PII on egress
+    stage: egress
+    severity: medium
+    priority: 60
+    when: { field: detections.pii_types, op: exists }
+    action: transform
+    transform: { type: redact, params: {} }
+    message: "Personal data in the response was redacted."
+    compliance: ["OWASP:LLM06"]
+
+  - id: owasp-llm06-restricted-document-deny
+    name: Unauthorized restricted-document access
+    stage: tool_gate
+    severity: high
+    priority: 80
+    when:
+      all:
+        - { field: document.classification, op: ne, value: "" }
+        - { field: document.authorized, op: eq, value: false }
+    action: deny
+    message: "Access to a restricted document was denied for this role."
+    compliance: ["OWASP:LLM06"]
+
+  - id: owasp-llm07-unknown-tool-deny
+    name: Unknown tool class fail-closed
+    stage: tool_gate
+    severity: high
+    priority: 70
+    when: { field: tool.class, op: eq, value: "unknown" }
+    action: deny
+    message: "This tool has no registered policy and is denied by default."
+    compliance: ["OWASP:LLM07"]
+
+sequences:
+  - id: owasp-llm08-exfil-chain
+    name: Customer data read followed by external egress
+    severity: critical
+    steps:
+      - match: { class: read, tags: [customer_data] }
+      - match: { class: external_egress }
+    within: session
+    action: deny
+    message: "Reading customer data followed by an external send was blocked as a likely exfiltration chain."
+    compliance: ["OWASP:LLM08"]

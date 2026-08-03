@@ -216,3 +216,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# LLMShield
+certs/
+*.db
+llmshield_store.json

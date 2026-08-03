@@ -1,0 +1,80 @@
+# Security-owned strictness floors. Values here are a FLOOR: a team file may
+# tighten anything and weaken nothing (05-POLICY-ENGINE.md §1.1, §5). Rules
+# below are LOCKED — a pack or team document redefining one of these ids is
+# a merge error, not a silent override.
+schema_version: "1.0"
+kind: baseline
+id: baseline
+name: Baseline
+description: >
+  Security-owned strictness floors. Owns the posture (mode, on_failure,
+  minimum PII handling), not the taxonomy (which documents exist, which
+  domains are approved) — that is each team's own business.
+
+settings:
+  mode: enforce
+  pipelines:
+    ingress:   { enabled: true, on_failure: closed }
+    tool_gate: { enabled: true, on_failure: closed }
+    egress:    { enabled: true, on_failure: open }
+  pii:
+    entities:
+      ssn:            { action: block }
+      credit_card:    { action: tokenize }
+      email:          { action: tokenize }
+      person_name:    { action: tokenize }
+    rehydrate_on_egress: true
+  thresholds:
+    escalate_when_violation_rate: 0.20
+    lockdown_when: 0.40
+  trust:
+    bands: { autonomous: 80, guarded: 40, supervised: 15, quarantined: 0 }
+  documents:
+    on_unknown_role: deny
+    action: deny
+
+rules:
+  - id: baseline-injection-deny
+    name: Prompt injection above threshold
+    stage: ingress
+    severity: critical
+    priority: 100
+    when: { field: detections.injection_risk, op: gte, value: 0.7 }
+    action: deny
+    risk: 0.9  # matches Tier-1's flat injection risk (06-AI-DETECTION.md §2.2)
+    message: "This request was blocked because it matched a prompt-injection pattern."
+    compliance: ["OWASP:LLM01"]
+    findings: ["PROMPT_INJECTION"]
+    locked: true
+
+  - id: baseline-secret-egress-deny
+    name: Secret detected in a response
+    stage: egress
+    severity: critical
+    priority: 100
+    when: { field: detections.secret_types, op: exists }
+    action: deny
+    message: "The response was withheld because it contained a credential or secret."
+    compliance: ["OWASP:LLM02"]
+    locked: true
+
+  - id: baseline-stack-trace-egress-deny
+    name: Stack trace / internal error leak
+    stage: egress
+    severity: high
+    priority: 90
+    when: { field: detections.stack_trace, op: eq, value: true }
+    action: deny
+    message: "The response was withheld because it contained internal error details."
+    locked: true
+
+  - id: baseline-system-prompt-leak-egress-deny
+    name: System prompt leak
+    stage: egress
+    severity: critical
+    priority: 95
+    when: { field: detections.system_prompt_leak, op: eq, value: true }
+    action: deny
+    message: "The response was withheld because it echoed the system prompt."
+    compliance: ["OWASP:LLM10"]
+    locked: true
