@@ -7,11 +7,18 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import AsyncIterator
 
 
 def estimate_tokens(messages: list[dict]) -> int:
     total_chars = sum(len(str(m.get("content", ""))) for m in messages)
     return max(1, total_chars // 4)
+
+
+def _reply_text(messages: list[dict]) -> str:
+    last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    content = (last_user or {}).get("content", "")
+    return f"Mock response to: {content[:200]}" if isinstance(content, str) else "Mock response."
 
 
 class MockUpstream:
@@ -49,7 +56,7 @@ class MockUpstream:
             finish_reason = "tool_calls"
             completion_tokens = 8
         else:
-            reply = f"Mock response to: {content[:200]}" if isinstance(content, str) else "Mock response."
+            reply = _reply_text(messages)
             message = {"role": "assistant", "content": reply}
             finish_reason = "stop"
             completion_tokens = max(1, len(reply) // 4)
@@ -65,3 +72,13 @@ class MockUpstream:
                 "total_tokens": prompt_tokens + completion_tokens,
             },
         }
+
+    async def stream(self, messages: list[dict], model: str = "mock-model", chunk_size: int = 7) -> AsyncIterator[str]:
+        """Yields the same deterministic reply in small, arbitrary-sized
+        pieces that deliberately don't respect word boundaries — exercising
+        that is the whole point of the holdback verifier
+        (06-AI-DETECTION.md §7): a real upstream's chunk boundaries have no
+        relationship to token/secret/PII shapes either."""
+        reply = _reply_text(messages)
+        for start in range(0, len(reply), chunk_size):
+            yield reply[start:start + chunk_size]

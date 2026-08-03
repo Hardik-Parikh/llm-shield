@@ -7,6 +7,10 @@ trailer) to commit messages in this repository. Write commit messages as
 if authored directly by the committing user, with no mention of Claude,
 Anthropic, or AI assistance anywhere in the message.
 
+Do **not** reference milestone labels (e.g. "M1", "M6") in commit messages
+either. Describe what the commit actually does (e.g. "add the tool gate")
+rather than which internal milestone it corresponds to.
+
 ## Architecture documentation
 
 Every architecture-level decision or design — not routine code changes, but

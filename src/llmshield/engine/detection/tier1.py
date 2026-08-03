@@ -392,8 +392,14 @@ _PLACEHOLDER_NAMES = {
 }
 
 
+def canonical_entity_name(entity: str) -> str:
+    """The one canonical name-per-entity map, reused by both the irreversible
+    [REDACTED_X] placeholder and the vault's [PII-X-hex] token (vault.py)."""
+    return _PLACEHOLDER_NAMES.get(entity, entity.upper())
+
+
 def placeholder_for(entity: str) -> str:
-    return f"[REDACTED_{_PLACEHOLDER_NAMES.get(entity, entity.upper())}]"
+    return f"[REDACTED_{canonical_entity_name(entity)}]"
 
 
 def redact(text: str, matches: list[PIIMatch]) -> str:

@@ -27,6 +27,10 @@ _INTERNAL_HOSTNAME = re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.internal\.[\w.-]+\b")
 _INTERNAL_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.internal\b", re.IGNORECASE)
 _URL = re.compile(r"https?://([\w.-]+)")
 
+_TOOL_CONFIRMATION = re.compile(
+    r"\bI(?:'ve| have)\s+(deleted|sent|updated|created|removed|emailed)\b", re.IGNORECASE
+)
+
 
 @dataclass
 class EgressSignals:
@@ -65,6 +69,14 @@ def detect_egress_leaks(text: str, approved_domains: set[str] | None = None) -> 
             break
 
     return signals
+
+
+def detect_tool_confirmations(text: str) -> list[str]:
+    """Claims of a completed action ("I've deleted...") exposed so a rule
+    can compare them against the tools that actually ran this session
+    (06-AI-DETECTION.md §7.1) — a model asserting it deleted a record it
+    never called is a governance failure even though nothing dangerous ran."""
+    return [m.group(1).lower() for m in _TOOL_CONFIRMATION.finditer(text)]
 
 
 def system_prompt_similarity(response_text: str, system_prompt: str) -> float:
