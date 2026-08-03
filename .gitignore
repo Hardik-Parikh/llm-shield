@@ -221,3 +221,5 @@ __marimo__/
 certs/
 *.db
 llmshield_store.json
+
+llm-guardrail-gateway-spec 15.31.17/
