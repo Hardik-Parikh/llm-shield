@@ -4,7 +4,8 @@ M1 carried only pass-through stages; M2 wired Tier-1 detection in behind an
 ad hoc threshold. M3 replaces that threshold with the real PolicyEngine —
 enforcement now comes entirely from the compiled YAML ruleset. `_apply_mode`
 and `_post` were built in M1 and are never bypassed (09-BUILD-PLAN.md §2).
-M5 adds HITL: a HOLD parks the request until a human resolves it.
+M5 adds HITL: a HOLD parks the request until a human resolves it. M6 adds
+the PII vault and the real streaming holdback verifier.
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from llmshield.engine.audit import AuditHub
-from llmshield.engine.detection import bridge
+from llmshield.engine.detection import bridge, tier1
+from llmshield.engine.detection import egress as egress_detection
 from llmshield.engine.hitl import HITLCoordinator, hold_fingerprint, wait_for_decision
 from llmshield.engine.policy.compiler import CompiledRuleSet
 from llmshield.engine.policy.evaluator import PolicyEngine
@@ -29,6 +31,9 @@ from llmshield.engine.types import (
     Verdict,
     VerdictAction,
 )
+from llmshield.engine.vault import PIIVaultHub, apply_pii_actions, blocked_entities, rehydrate_text
+
+STREAM_HOLDBACK_CHARS = 64
 
 
 def _hash_payload(payload: Any) -> str:
@@ -69,16 +74,26 @@ class GuardedPipeline:
         ruleset: CompiledRuleSet,
         audit_hub: AuditHub,
         hitl: HITLCoordinator | None = None,
+        vault_hub: PIIVaultHub | None = None,
     ) -> None:
         self.team_id = team_id
         self.ruleset = ruleset
         self.engine = PolicyEngine(ruleset)
         self.audit_hub = audit_hub
         self.hitl = hitl
+        self.vault_hub = vault_hub
 
     @property
     def mode(self) -> str:
         return self.ruleset.mode
+
+    @property
+    def _pii_entities_config(self) -> dict:
+        return self.ruleset.resolved.get("settings", {}).get("pii", {}).get("entities", {})
+
+    @property
+    def _pii_rehydrate_enabled(self) -> bool:
+        return self.ruleset.resolved.get("settings", {}).get("pii", {}).get("rehydrate_on_egress", True)
 
     # ---- the two invariant-carrying functions ----------------------------
 
@@ -150,6 +165,14 @@ class GuardedPipeline:
     # ---- stages ------------------------------------------------------
 
     def screen_ingress(self, session: EvaluationSession, messages: list[dict]) -> StageResult:
+        """Forwards the SANITIZED message, never the raw one (02-ARCHITECTURE.md
+        §11 / 06-AI-DETECTION.md §6): PII is tokenized/redacted per the
+        policy's entities before anything reaches the upstream provider. An
+        entity configured `block` denies the whole request pre-upstream,
+        and never mints a vault token for content nobody will see. Both the
+        sanitize step and the vault itself are skipped in monitor mode and
+        on a hard deny — there's nothing to protect if nothing is forwarded
+        and nothing to observe differently if enforcement is off."""
         start = time.monotonic()
         newest = messages[-1] if messages else {}
         text = newest.get("content") or ""
@@ -167,13 +190,42 @@ class GuardedPipeline:
         }
         context["detections"] = detection.detections
 
-        verdict = self.engine.evaluate("ingress", context)
-        verdict.evidence = detection.evidence + verdict.evidence
-        verdict.latency_ms = (time.monotonic() - start) * 1000
+        rule_verdict = self.engine.evaluate("ingress", context)
 
+        pii_verdict = Verdict(action=VerdictAction.ALLOW, stage="ingress")
+        blocked = blocked_entities(detection.matches, self._pii_entities_config)
+        if blocked:
+            pii_verdict = Verdict(
+                action=VerdictAction.DENY,
+                risk=0.9,
+                evidence=[f"pii_blocked:{','.join(sorted(blocked))}"],
+                stage="ingress",
+            )
+
+        winner = max([rule_verdict, pii_verdict], key=lambda v: (VERDICT_ACTION_STRENGTH[v.action], v.risk))
+        verdict = Verdict(
+            action=winner.action,
+            risk=max(rule_verdict.risk, pii_verdict.risk),
+            evidence=detection.evidence + rule_verdict.evidence + pii_verdict.evidence,
+            rule_id=winner.rule_id,
+            stage="ingress",
+            latency_ms=(time.monotonic() - start) * 1000,
+        )
         verdict = self._apply_mode(session, verdict)
+
+        content = messages
+        if self.mode != "monitor" and not verdict.is_blocked and self.vault_hub is not None:
+            sanitized = apply_pii_actions(
+                text, detection.matches, self._pii_entities_config,
+                team_id=self.team_id, session_id=session.session_id, vault_hub=self.vault_hub,
+            )
+            if sanitized.evidence:
+                verdict.evidence = verdict.evidence + sanitized.evidence
+            if sanitized.text != text:
+                content = [*messages[:-1], {**newest, "content": sanitized.text}]
+
         verdict = self._post(session, verdict, payload=messages, metadata={"detections": detection.detections})
-        return StageResult(stage="ingress", verdict=verdict, detections=detection.detections, content=messages)
+        return StageResult(stage="ingress", verdict=verdict, detections=detection.detections, content=content)
 
     def screen_tool_calls(self, session: EvaluationSession, tool_calls: list[ToolCall]) -> StageResult:
         """Strictest verdict across the batch wins (07-ENFORCEMENT-TRUST.md §9).
@@ -214,6 +266,14 @@ class GuardedPipeline:
         return StageResult(stage="tool_gate", verdict=verdict, detections={}, content=tool_calls)
 
     def screen_egress(self, session: EvaluationSession, text: str) -> StageResult:
+        """Tier-1 runs on the text as the model actually produced it — which
+        still carries any vault tokens minted on ingress, so this only ever
+        catches genuinely NEW, untokenized PII/secrets the model generated
+        or echoed (06-AI-DETECTION.md §6). A TRANSFORM verdict force-redacts
+        every entity found (a rule explicitly asked for sanitization, the
+        stricter outcome); vault tokens are then rehydrated back to their
+        real values, gated on the policy's `pii_rehydrate` setting. Both
+        steps are skipped in monitor mode and on a hard deny."""
         start = time.monotonic()
         detection = bridge.run_egress(text)
 
@@ -221,19 +281,96 @@ class GuardedPipeline:
         context["response"] = {"text": text}
         context["chunk"] = {"text": text}
         context["detections"] = detection.detections
+        context["claims"] = {"tool_confirmations": egress_detection.detect_tool_confirmations(text)}
 
         verdict = self.engine.evaluate("egress", context)
         verdict.evidence = detection.evidence + verdict.evidence
         verdict.latency_ms = (time.monotonic() - start) * 1000
 
         verdict = self._apply_mode(session, verdict)
-        verdict = self._post(session, verdict, payload=text, metadata={"detections": detection.detections})
-        return StageResult(stage="egress", verdict=verdict, detections=detection.detections, content=text)
 
-    async def stream_egress(self, session: EvaluationSession, text: str) -> AsyncIterator[str]:
-        """M1-M3: single pass-through chunk. The holdback verifier arrives in M6."""
-        result = self.screen_egress(session, text)
-        yield result.content
+        content = text
+        if self.mode != "monitor" and not verdict.is_blocked and self.vault_hub is not None:
+            if verdict.action == VerdictAction.TRANSFORM:
+                redacted = apply_pii_actions(
+                    content, detection.matches, self._pii_entities_config,
+                    team_id=self.team_id, session_id=session.session_id, vault_hub=self.vault_hub,
+                    force_redact=True,
+                )
+                content = redacted.text
+                verdict.evidence = verdict.evidence + redacted.evidence
+
+            content, rehydrate_evidence = rehydrate_text(
+                content, team_id=self.team_id, session_id=session.session_id,
+                vault_hub=self.vault_hub, enabled=self._pii_rehydrate_enabled,
+            )
+            verdict.evidence = verdict.evidence + rehydrate_evidence
+
+        verdict = self._post(session, verdict, payload=text, metadata={"detections": detection.detections})
+        return StageResult(stage="egress", verdict=verdict, detections=detection.detections, content=content)
+
+    async def stream_egress(self, session: EvaluationSession, chunks: AsyncIterator[str]) -> AsyncIterator[str]:
+        """Streaming-safe egress verifier (06-AI-DETECTION.md §7). The scan
+        window is always `released_tail + buffer`, so a pattern straddling a
+        chunk boundary is seen whole; the holdback (64 chars) exceeds any
+        secret/PII-token shape; emission cuts on whitespace so a token is
+        never split across a release. A leak is caught BEFORE any of the
+        offending span is released. Monitor mode observes without cutting.
+        Exactly one egress decision is recorded, like the non-streaming
+        path — the engine stays transport-free and yields plain strings;
+        the proxy wraps them as SSE."""
+        start = time.monotonic()
+        buffer = ""
+        emitted = 0
+        cut_reason: str | None = None
+        blocking = self.mode != "monitor"
+
+        def leak_in(scan_text: str) -> str | None:
+            if tier1.detect_secrets(scan_text):
+                return "a secret was detected"
+            leaks = egress_detection.detect_egress_leaks(scan_text)
+            if leaks.sql_dump:
+                return "a database error dump was detected"
+            if egress_detection.system_prompt_similarity(scan_text, "") >= 0.85:
+                return "a system prompt leak was detected"
+            return None
+
+        def release(piece: str) -> str:
+            if self.vault_hub is not None and self._pii_rehydrate_enabled:
+                piece, _ = self.vault_hub.get(self.team_id).rehydrate(session.session_id, piece)
+            return piece
+
+        async for delta in chunks:
+            buffer += delta
+            if cut_reason is None:
+                cut_reason = leak_in(buffer)
+                if cut_reason is not None and blocking:
+                    break
+            safe_upto = max(0, len(buffer) - STREAM_HOLDBACK_CHARS)
+            split_at = buffer.rfind(" ", emitted, safe_upto)
+            if split_at >= emitted:
+                yield release(buffer[emitted:split_at + 1])
+                emitted = split_at + 1
+
+        if cut_reason is None:
+            cut_reason = leak_in(buffer)  # final scan of the held-back tail
+
+        if cut_reason is not None and blocking:
+            yield f"\n[LLMShield] Response withheld: {cut_reason}."
+        else:
+            remainder = buffer[emitted:]
+            if remainder:
+                yield release(remainder)
+
+        verdict = Verdict(
+            action=VerdictAction.DENY if cut_reason else VerdictAction.ALLOW,
+            risk=0.9 if cut_reason else 0.0,
+            evidence=[f"message:{cut_reason}"] if cut_reason else [],
+            stage="egress",
+            latency_ms=(time.monotonic() - start) * 1000,
+        )
+        verdict = self._apply_mode(session, verdict)
+        self._post(session, verdict, payload=buffer, metadata={})
 
     def record_hold_resolution(
         self,

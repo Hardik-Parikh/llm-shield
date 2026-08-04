@@ -1,11 +1,8 @@
 """Data plane (:8000). Authenticates LLM traffic by gateway key.
 
-M1 built the shell; M2 wired Tier-1 detection in; M3 replaced the ad hoc
-threshold with the real compiled policy engine, hot-reloaded per team; M4
-added the tool gate. M5 adds HITL: a HOLD parks the request until a human
-resolves it via the approvals API below.
-Real provider forwarding, dialect translation, streaming and PII vault
-all arrive in later milestones.
+Real provider forwarding and dialect translation arrive in later
+milestones. The proxy currently authenticates, screens, and streams
+against the deterministic MockUpstream only.
 """
 
 from __future__ import annotations
@@ -13,11 +10,12 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from llmshield.control.store import JSONStore, Team
@@ -27,7 +25,10 @@ from llmshield.engine.pipeline import GuardedPipeline
 from llmshield.engine.policy.compiler import CompiledRuleSet
 from llmshield.engine.policy.loader import PolicyLoader
 from llmshield.engine.types import EvaluationSession, ToolCall, Verdict
+from llmshield.engine.vault import PIIVaultHub
 from llmshield.proxy.upstream import MockUpstream
+
+STREAM_CHUNK_CHARS = 7
 
 app = FastAPI(title="LLMShield Proxy")
 
@@ -48,6 +49,7 @@ app.add_middleware(
 _store = JSONStore(os.environ.get("LLMSHIELD_STORE", "./llmshield_store.json"))
 _audit_hub = AuditHub()
 _hitl_waiter_hub = HITLWaiterHub()
+_vault_hub = PIIVaultHub()
 _sessions: dict[str, EvaluationSession] = {}
 _policy_loaders: dict[str, PolicyLoader] = {}
 _upstream = MockUpstream()
@@ -63,6 +65,10 @@ def get_audit_hub() -> AuditHub:
 
 def get_hitl_waiter_hub() -> HITLWaiterHub:
     return _hitl_waiter_hub
+
+
+def get_vault_hub() -> PIIVaultHub:
+    return _vault_hub
 
 
 def _get_session(team_id: str, session_id: str) -> EvaluationSession:
@@ -122,7 +128,7 @@ def _human_reason(verdict: Verdict) -> str:
     return verdict.evidence[0] if verdict.evidence else "policy violation"
 
 
-def _degraded_response(verdict: Verdict, headers: dict, base: dict | None = None) -> JSONResponse:
+def _degraded_body(verdict: Verdict, base: dict | None = None) -> dict:
     """A deny/unapproved-hold never crashes the agent loop (02-ARCHITECTURE.md §4.3)."""
     reason = _human_reason(verdict)
     rule_suffix = f" (rule: {verdict.rule_id})" if verdict.rule_id else ""
@@ -138,7 +144,61 @@ def _degraded_response(verdict: Verdict, headers: dict, base: dict | None = None
         "risk": verdict.risk,
         "evidence": verdict.evidence,
     }
-    return JSONResponse(content=body, headers=headers, status_code=200)
+    return body
+
+
+def _degraded_response(verdict: Verdict, headers: dict, base: dict | None = None) -> JSONResponse:
+    return JSONResponse(content=_degraded_body(verdict, base), headers=headers, status_code=200)
+
+
+# ---- SSE (04-API-SPEC.md §B1) -------------------------------------------------
+
+
+def _sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+def _chat_chunk(
+    completion_id: str, model: str, *,
+    content: str | None = None, tool_calls: list[dict] | None = None, finish_reason: str | None = None,
+) -> dict:
+    delta: dict = {}
+    if content is not None:
+        delta["content"] = content
+    if tool_calls is not None:
+        delta["tool_calls"] = tool_calls
+    return {
+        "id": completion_id, "object": "chat.completion.chunk", "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+
+
+async def _single_shot_sse(body: dict) -> AsyncIterator[str]:
+    """Every non-streaming-egress outcome (denial, tool call, HITL result) is
+    re-emitted as a single-shot SSE sequence, so a streaming client always
+    receives a valid stream."""
+    choice = body["choices"][0]
+    message = choice["message"]
+    yield _sse(_chat_chunk(
+        body.get("id", "llmshield"), body.get("model", "mock-model"),
+        content=message.get("content"), tool_calls=message.get("tool_calls"),
+        finish_reason=choice.get("finish_reason", "stop"),
+    ))
+    yield "data: [DONE]\n\n"
+
+
+async def _fake_upstream_chunks(text: str, size: int = STREAM_CHUNK_CHARS) -> AsyncIterator[str]:
+    for start in range(0, len(text), size):
+        yield text[start:start + size]
+
+
+async def _stream_text_sse(
+    pipeline: GuardedPipeline, session: EvaluationSession, completion_id: str, model: str, text: str,
+) -> AsyncIterator[str]:
+    async for piece in pipeline.stream_egress(session, _fake_upstream_chunks(text)):
+        yield _sse(_chat_chunk(completion_id, model, content=piece))
+    yield _sse(_chat_chunk(completion_id, model, content="", finish_reason="stop"))
+    yield "data: [DONE]\n\n"
 
 
 @app.get("/health")
@@ -154,7 +214,7 @@ async def chat_completions(
     x_session_id: str = Header(default="default", alias="X-Session-Id"),
     x_llmshield_user_role: str = Header(default="", alias="X-LLMShield-User-Role"),
     x_llmshield_user_id: str = Header(default="", alias="X-LLMShield-User-Id"),
-) -> JSONResponse:
+) -> Response:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing gateway key")
     gateway_key = authorization.removeprefix("Bearer ").strip()
@@ -169,6 +229,7 @@ async def chat_completions(
     messages: list[dict] = body.get("messages", [])
     tools = body.get("tools")
     model = body.get("model", "mock-model")
+    stream = bool(body.get("stream"))
 
     if team.model_allowlist and model not in team.model_allowlist:
         raise HTTPException(status_code=400, detail=f"Model '{model}' is not in the allowlist")
@@ -183,14 +244,19 @@ async def chat_completions(
     hitl = HITLCoordinator(
         store=_store, waiter_hub=_hitl_waiter_hub, timeout_seconds=governance["hitl_timeout_seconds"]
     )
-    pipeline = GuardedPipeline(team_id=team_id, ruleset=ruleset, audit_hub=_audit_hub, hitl=hitl)
+    pipeline = GuardedPipeline(
+        team_id=team_id, ruleset=ruleset, audit_hub=_audit_hub, hitl=hitl, vault_hub=_vault_hub,
+    )
 
     headers = {"X-LLMShield-Workflow": session.workflow_id, "X-LLMShield-Mode": ruleset.mode}
 
     ingress = pipeline.screen_ingress(session, messages)
     headers["X-LLMShield-Ingress"] = ingress.verdict.action.value
     if ingress.verdict.is_blocked:
-        return _degraded_response(ingress.verdict, headers)
+        degraded = _degraded_body(ingress.verdict)
+        if stream:
+            return StreamingResponse(_single_shot_sse(degraded), media_type="text/event-stream", headers=headers)
+        return JSONResponse(content=degraded, headers=headers)
 
     completion = _upstream.complete(ingress.content, tools=tools, model=model)
     choice = completion["choices"][0]
@@ -215,11 +281,22 @@ async def chat_completions(
                 completion["choices"][0]["message"]["tool_calls"] = _tool_calls_to_openai_shape(resolved.content)
 
         headers["X-LLMShield-ToolGate"] = verdict.action.value
-        if verdict.is_blocked or verdict.is_held:
-            return _degraded_response(verdict, headers, base=completion)
-        return JSONResponse(content=completion, headers=headers)
+        response_body = (
+            _degraded_body(verdict, base=completion) if (verdict.is_blocked or verdict.is_held) else completion
+        )
+        if stream:
+            return StreamingResponse(_single_shot_sse(response_body), media_type="text/event-stream", headers=headers)
+        return JSONResponse(content=response_body, headers=headers)
 
     text = choice["message"].get("content") or ""
+
+    if stream:
+        headers["X-LLMShield-Egress"] = "stream"
+        return StreamingResponse(
+            _stream_text_sse(pipeline, session, completion["id"], model, text),
+            media_type="text/event-stream", headers=headers,
+        )
+
     egress = pipeline.screen_egress(session, text)
     headers["X-LLMShield-Egress"] = egress.verdict.action.value
     if egress.verdict.is_blocked:
