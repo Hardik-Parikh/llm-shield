@@ -1,5 +1,9 @@
 # Documentation
 
+[`ARCHITECTURE.md`](ARCHITECTURE.md) is the system-level walkthrough — what's
+built, how the pieces fit together, request lifecycle, module map. Start
+there.
+
 `decisions/` holds architecture decision records (ADRs) for LLMShield's
 backend, one file per milestone or major design point, numbered
 sequentially. Each record captures what was decided and why — not a
