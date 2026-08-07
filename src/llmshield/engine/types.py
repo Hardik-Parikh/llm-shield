@@ -98,6 +98,9 @@ class EvaluationSession:
     tool_calls_this_session: list[ToolCall] = field(default_factory=list)
     tags: set[str] = field(default_factory=set)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # Touched on every decision; telemetry orders sessions by it so the console
+    # shows the ones actually moving, not the ones that happen to exist.
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def __post_init__(self) -> None:
         self.trust_score = max(0.0, min(100.0, self.trust_score))

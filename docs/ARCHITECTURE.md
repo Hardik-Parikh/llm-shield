@@ -1,7 +1,8 @@
 # Architecture overview
 
 This is the "how it all fits together" map of what's built so far (through
-the PII vault / streaming egress milestone). `decisions/` records *why* each
+the trust / circuit-breaker / enforcement-modes milestone). `decisions/`
+records *why* each
 choice was made and what invariant it protects; this document is the *what*
 and *how* — read it first, then drop into the relevant ADR for rationale.
 
@@ -17,7 +18,7 @@ gateway key.
 
 | Plane | Port | Entry point | Role |
 |---|---|---|---|
-| Data plane (proxy) | 8000 | `src/llmshield/proxy/main.py` | Screens live traffic: `/t/{team_id}/v1/chat/completions`, the HITL approve/deny API |
+| Data plane (proxy) | 8000 | `src/llmshield/proxy/main.py` | Screens live traffic: `/t/{team_id}/v1/chat/completions`, the HITL approve/deny API, the telemetry API |
 | Control plane (portal) | 8001 | `src/llmshield/portal/app.py` | Team/governance CRUD (currently a stub — `/health` only; full CRUD is a later milestone) |
 
 Both are FastAPI apps started via `llmshield-proxy` / `llmshield-portal`
@@ -43,6 +44,8 @@ proxy/main.py  --(dicts, strings)-->  engine/pipeline.py (GuardedPipeline)
                                          |-- engine/detection/ (tier1 regex/checksum, egress signals)
                                          |-- engine/vault.py   (PII tokenize/redact/rehydrate)
                                          |-- engine/hitl.py    (hold/park/resolve)
+                                         |-- engine/trust.py   (session trust, circuit breaker)
+                                         |-- engine/telemetry.py (read-only projection of the above)
                                          |-- engine/audit.py   (hash-chained ledger)
 ```
 
@@ -50,7 +53,10 @@ proxy/main.py  --(dicts, strings)-->  engine/pipeline.py (GuardedPipeline)
 
 One `GuardedPipeline` instance is built per request in
 `chat_completions()` (`proxy/main.py`), wired with the team's compiled
-policy, the shared audit/HITL/vault hubs. It runs up to three stages:
+policy, the shared audit/HITL/vault/breaker hubs. Before any of it, a team
+in breaker **lockdown** is denied pre-ingress by `check_lockdown` (see
+[Trust and the circuit breaker](#trust-and-the-circuit-breaker)). Otherwise it
+runs up to three stages:
 
 1. **`screen_ingress`** — runs Tier-1 detection on the newest message, asks
    the policy engine for an `ingress` verdict, separately checks for any PII
@@ -80,16 +86,20 @@ Every one of these calls funnels through two functions that exist to make
 two invariants *structural*, not conventions someone can forget:
 
 - **`_apply_mode`** — the only place a policy verdict becomes the enforced
-  action. In `monitor` mode, any non-allow verdict is downgraded to `ALLOW`
-  and the original intent is preserved on `Verdict.would_have`. No stage
-  enforces anything by calling something else.
-- **`_post`** — the only place a decision is recorded: session bookkeeping
-  (`violation_count`, `request_count`) plus exactly one hash-chained audit
-  event. A pending `HOLD` records nothing by itself; its *resolution*
-  (approve/deny/timeout) is a second, separate call through the same path.
+  action. It applies all three modes: `monitor` downgrades any non-allow
+  verdict to `ALLOW` and preserves the intent on `Verdict.would_have`;
+  `enforce` applies verdicts as written; `adaptive` additionally re-postures
+  on the session's trust band. An escalated breaker hardens every `HOLD` into
+  a `DENY` here too. No stage enforces anything by calling something else.
+- **`_post`** — the only place a decision is recorded: session trust and
+  counters, the breaker window and live feed, plus exactly one hash-chained
+  audit event. A pending `HOLD` records an audit event but moves no trust and
+  never enters the breaker window; its *resolution* (approve/deny/timeout) is
+  a second, separate call through the same path, and that is what counts.
 
 Both live in `engine/pipeline.py` and are documented in
-[0001](decisions/0001-engine-contract-and-invariants.md).
+[0001](decisions/0001-engine-contract-and-invariants.md) and
+[0007](decisions/0007-trust-breaker-modes.md).
 
 ## Policy: from YAML to a verdict
 
@@ -209,6 +219,32 @@ waiting request. If nobody responds, a per-team timeout resolves it as
 `timeout` (treated as a denial). See
 [0005](decisions/0005-hitl.md).
 
+## Trust and the circuit breaker
+
+`engine/trust.py` holds two independent things and the arithmetic that joins
+them. **Session trust** (0–100, starting at 50, keyed `team_id:session_id`)
+answers *"is this caller behaving?"* — a violation costs 5/15/30/50 by
+severity, a clean allow recovers +2, and the score lands the session in one
+of four bands: `quarantined` / `supervised` / `guarded` / `autonomous`. The
+**circuit breaker** (per team, 120s sliding window, minimum sample 4) answers
+*"is this team failing?"* — ≥20% escalates, ≥40% locks down, and the state is
+recomputed on every record and read so a team recovers on its own as entries
+age out.
+
+The two meet in `adaptive` mode: a quarantined session has anything flagged
+denied, a supervised one has holds denied, and an escalated breaker shifts
+*every* session one band stricter — so the whole team tightens without anyone
+editing a policy.
+
+One rule underpins all of it: **a pending `HOLD` is a question, not a
+failure.** It never enters the breaker window and never moves trust; its
+resolution does, exactly once. Without it, a team using HITL as designed
+trips its own lockdown and its best-behaved callers drain toward
+`supervised`, where adaptive starts denying the very holds a human keeps
+approving. `engine/telemetry.py` is a pure read-only projection over the
+breaker and the session hub, served at `GET /api/telemetry/{team}`. See
+[0007](decisions/0007-trust-breaker-modes.md).
+
 ## Audit ledger
 
 `engine/audit.py`: an in-memory, hash-chained, append-only log —
@@ -224,13 +260,14 @@ follows from there being one path.
 
 Every piece of shared, per-team state follows the same `team_id -> object`
 hub shape with no global singleton: `AuditHub`, `PIIVaultHub`,
-`HITLWaiterHub`, plus the proxy's own `_policy_loaders` and `_sessions`
-dicts keyed by team. This is a repeated pattern, not incidental — see
+`HITLWaiterHub`, `SessionHub`, `BreakerHub`, plus the proxy's own
+`_policy_loaders` dict keyed by team. This is a repeated pattern, not
+incidental — see
 [0001](decisions/0001-engine-contract-and-invariants.md).
 
 ## Testing
 
-`tests/` mirrors `src/llmshield/` module-for-module (364 tests as of this
+`tests/` mirrors `src/llmshield/` module-for-module (432 tests as of this
 writing, `pytest -q`). Notable pattern: HITL tests that need a hold and its
 resolution to run as two coroutines on the *same* event loop use
 `httpx.AsyncClient(transport=ASGITransport(...))` with `asyncio.create_task`

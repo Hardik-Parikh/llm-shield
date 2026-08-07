@@ -5,7 +5,10 @@ ad hoc threshold. M3 replaces that threshold with the real PolicyEngine —
 enforcement now comes entirely from the compiled YAML ruleset. `_apply_mode`
 and `_post` were built in M1 and are never bypassed (09-BUILD-PLAN.md §2).
 M5 adds HITL: a HOLD parks the request until a human resolves it. M6 adds
-the PII vault and the real streaming holdback verifier.
+the PII vault and the real streaming holdback verifier. M7 completes both
+functions: `_apply_mode` now carries all three enforcement modes plus the
+breaker's global coupling, and `_post` moves session trust and feeds the
+breaker window.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import hashlib
 import json
 import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 from llmshield.engine.audit import AuditHub
@@ -22,6 +26,17 @@ from llmshield.engine.detection import egress as egress_detection
 from llmshield.engine.hitl import HITLCoordinator, hold_fingerprint, wait_for_decision
 from llmshield.engine.policy.compiler import CompiledRuleSet
 from llmshield.engine.policy.evaluator import PolicyEngine
+from llmshield.engine.telemetry import decision_event
+from llmshield.engine.trust import (
+    BreakerConfig,
+    CircuitBreaker,
+    TrustConfig,
+    apply_outcome,
+    band_for,
+    is_pending_hold,
+    is_violation,
+    stricter_band,
+)
 from llmshield.engine.types import (
     VERDICT_ACTION_STRENGTH,
     AuditEvent,
@@ -40,22 +55,35 @@ def _hash_payload(payload: Any) -> str:
     return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
 
 
-def _posture(trust_score: float) -> str:
-    """Placeholder banding until the full trust engine lands in M7."""
-    if trust_score >= 80:
-        return "autonomous"
-    if trust_score >= 40:
-        return "guarded"
-    if trust_score >= 15:
-        return "supervised"
-    return "quarantined"
+def _observe_only(verdict: Verdict) -> Verdict:
+    """monitor: detect everything, block nothing (07 §1.1).
+
+    Downgrades ANY non-allow verdict, records the intent on `would_have` and
+    prepends a `would_have:` evidence line. `action=allow` + `would_have=deny`
+    is the WARN state, and it is a first-class field rather than a string
+    parsed back out of evidence because the console renders it and analytics
+    counts it.
+    """
+    if verdict.action == VerdictAction.ALLOW:
+        return verdict
+    return Verdict(
+        action=VerdictAction.ALLOW,
+        content=verdict.content,
+        risk=verdict.risk,
+        evidence=[f"would_have:{verdict.action.value}", *verdict.evidence],
+        rule_id=verdict.rule_id,
+        stage=verdict.stage,
+        latency_ms=verdict.latency_ms,
+        would_have=verdict.action,
+        relaxed_by=verdict.relaxed_by,
+    )
 
 
-def _base_context(session: EvaluationSession, mode: str) -> dict:
+def _base_context(session: EvaluationSession, mode: str, trust: TrustConfig) -> dict:
     return {
         "session": {
             "trust_score": session.trust_score,
-            "posture": _posture(session.trust_score),
+            "posture": band_for(session.trust_score, trust.bands),
             "tags": sorted(session.tags),
             "violation_count": session.violation_count,
             "request_count": session.request_count,
@@ -75,6 +103,7 @@ class GuardedPipeline:
         audit_hub: AuditHub,
         hitl: HITLCoordinator | None = None,
         vault_hub: PIIVaultHub | None = None,
+        breaker: CircuitBreaker | None = None,
     ) -> None:
         self.team_id = team_id
         self.ruleset = ruleset
@@ -82,6 +111,12 @@ class GuardedPipeline:
         self.audit_hub = audit_hub
         self.hitl = hitl
         self.vault_hub = vault_hub
+        self.breaker = breaker
+        self.trust = TrustConfig.from_resolved(ruleset.resolved)
+        if breaker is not None:
+            # Thresholds live in the team's policy, which hot-reloads — so the
+            # breaker is re-configured per request rather than at its birth.
+            breaker.configure(BreakerConfig.from_resolved(ruleset.resolved))
 
     @property
     def mode(self) -> str:
@@ -97,6 +132,10 @@ class GuardedPipeline:
 
     # ---- the two invariant-carrying functions ----------------------------
 
+    @property
+    def breaker_state(self) -> str:
+        return self.breaker.state() if self.breaker is not None else "closed"
+
     def _apply_mode(
         self,
         session: EvaluationSession,
@@ -106,21 +145,53 @@ class GuardedPipeline:
         """The single place a policy verdict becomes the action the team takes.
 
         Every stage routes through this, including ones that decide a block
-        without the rule engine (pii:block, budget, breaker, A2A structural) —
-        those land in later milestones but must still funnel through here.
+        without the rule engine (pii:block, the breaker lockdown, and later
+        budget and A2A structural attenuation) — that is the whole reason
+        monitor mode can be trusted to block nothing.
         """
-        if self.mode == "monitor" and verdict.action != VerdictAction.ALLOW:
-            return Verdict(
-                action=VerdictAction.ALLOW,
-                content=verdict.content,
-                risk=verdict.risk,
-                evidence=list(verdict.evidence),
-                rule_id=verdict.rule_id,
-                stage=verdict.stage,
-                latency_ms=verdict.latency_ms,
-                would_have=verdict.action,
-                relaxed_by=verdict.relaxed_by,
-            )
+        if self.mode == "monitor":
+            return _observe_only(verdict)
+
+        state = self.breaker_state
+        if verdict.action == VerdictAction.HOLD and state == "escalated":
+            # Global coupling (07 §1.3): escalation tightens the whole team at
+            # once, in every mode that enforces, without anyone editing policy.
+            verdict.evidence = ["breaker_escalated:hold→deny", *verdict.evidence]
+            verdict.action = VerdictAction.DENY
+
+        if self.mode == "adaptive":
+            verdict = self._adaptive_reposture(session, verdict, state)
+        return verdict
+
+    def _adaptive_reposture(
+        self, session: EvaluationSession, verdict: Verdict, breaker_state: str
+    ) -> Verdict:
+        """adaptive: enforce, plus real-time re-posturing on the session's band
+        (07 §1.3). quarantined denies anything flagged · supervised denies a
+        HOLD (too untrusted to spend a reviewer on) · guarded is exactly
+        enforce · autonomous may additionally spend tool trust, which arrives
+        with the tool-trust store.
+
+        Note what is missing: nothing here loosens a verdict. A DENY returns
+        untouched — that is the first floor trust can never buy — and the
+        second (a hold above `RELAX_RISK_CEILING`) belongs to the relaxation
+        path in `trust.may_relax`, not here.
+        """
+        if verdict.action in (VerdictAction.ALLOW, VerdictAction.DENY):
+            return verdict
+
+        band = band_for(session.trust_score, self.trust.bands)
+        if breaker_state == "escalated":
+            band = stricter_band(band)
+
+        denies_holds_only = band == "supervised" and verdict.action == VerdictAction.HOLD
+        if band == "quarantined" or denies_holds_only:
+            verdict.evidence = [
+                f"adaptive_escalation:{verdict.action.value}→deny",
+                f"session_band:{band} trust:{session.trust_score:.0f}",
+                *verdict.evidence,
+            ]
+            verdict.action = VerdictAction.DENY
         return verdict
 
     def _post(
@@ -130,16 +201,25 @@ class GuardedPipeline:
         *,
         payload: Any = None,
         metadata: dict | None = None,
+        screened: bool = True,
     ) -> Verdict:
-        """The single decision tail: session bookkeeping + hash-chained audit event.
+        """The single decision tail: session trust, the breaker window, and a
+        hash-chained audit event.
 
         Because there is exactly one tail, "every decision is recorded" is
-        structurally true. A pending HOLD moves nothing (07 §4.1) — the
-        resolution is what counts, and that lands with HITL in M5.
+        structurally true. A pending HOLD moves nothing (07 §4.1) — it is a
+        question, and its resolution is what counts, exactly once.
+
+        `screened=False` marks a decision that is not evidence about this
+        caller or this team's failure rate: it is audited and shown in the
+        feed, but moves no trust and never enters the breaker window. The
+        lockdown denial is the one such decision today.
         """
-        session.request_count += 1
-        if not verdict.is_held and verdict.intended_action != VerdictAction.ALLOW:
-            session.violation_count += 1
+        if screened:
+            apply_outcome(session, verdict, self.trust)
+        else:
+            session.request_count += 1
+            session.updated_at = datetime.now(UTC)
 
         event_metadata: dict = {"mode": self.mode, **(metadata or {})}
         if verdict.would_have is not None:
@@ -160,9 +240,57 @@ class GuardedPipeline:
             workflow_id=session.workflow_id,
         )
         self.audit_hub.get(self.team_id).append(event)
+
+        if self.breaker is not None:
+            self.breaker.record(
+                violation=is_violation(verdict),
+                event=decision_event(session, verdict),
+                counted=screened and not is_pending_hold(verdict),
+            )
         return verdict
 
     # ---- stages ------------------------------------------------------
+
+    def check_lockdown(self, session: EvaluationSession, prompt: str) -> StageResult | None:
+        """Deny-all for the team, checked BEFORE ingress (07 §3). Returns None
+        when the request should proceed to be screened normally.
+
+        The denial is deliberately **feed-only**: it never re-enters the
+        breaker window, because a lockdown that fed itself could never clear
+        and a lull would never recover. It is still written to the durable
+        ledger, stamped with the workflow id and the prompt, because it is a
+        real decision and every trace must show the prompt that produced it.
+
+        In monitor mode `_apply_mode` downgrades it to a `would_have` and this
+        returns None — the request goes on to be screened normally, which is
+        also what makes the breaker reachable at all in monitor.
+        """
+        if self.breaker is None or self.breaker.state() != "lockdown":
+            return None
+
+        rate = self.breaker.violation_rate()
+        window = int(self.breaker.config.window_seconds)
+        verdict = Verdict(
+            action=VerdictAction.DENY,
+            risk=1.0,
+            evidence=[
+                f"breaker:lockdown violation_rate:{rate:.0%} window:{window}s",
+                (
+                    f"message:the team circuit breaker is in lockdown after {rate:.0%} of the "
+                    f"last {self.breaker.sample} screened requests were blocked; "
+                    f"traffic resumes automatically as the {window}s window clears"
+                ),
+            ],
+            rule_id="breaker-lockdown",
+            stage="ingress",
+        )
+        verdict = self._apply_mode(session, verdict)
+        verdict = self._post(
+            session, verdict, payload=prompt, metadata={"breaker": "lockdown"}, screened=False
+        )
+        if not verdict.is_blocked:
+            return None
+        return StageResult(stage="ingress", verdict=verdict, detections={}, content=None)
 
     def screen_ingress(self, session: EvaluationSession, messages: list[dict]) -> StageResult:
         """Forwards the SANITIZED message, never the raw one (02-ARCHITECTURE.md
@@ -182,7 +310,7 @@ class GuardedPipeline:
 
         detection = bridge.run_ingress(text, is_tool_result=is_tool_result)
 
-        context = _base_context(session, self.mode)
+        context = _base_context(session, self.mode, self.trust)
         context["message"] = {
             "content": text,
             "role": newest.get("role", ""),
@@ -240,7 +368,7 @@ class GuardedPipeline:
             args_text = json.dumps(tc.arguments, sort_keys=True, default=str)
             detection = bridge.run_ingress(args_text)
 
-            context = _base_context(session, self.mode)
+            context = _base_context(session, self.mode, self.trust)
             context["tool"] = {"name": tc.name, "arguments": tc.arguments}
             context["history_entries"] = history_entries
             context["detections"] = detection.detections
@@ -277,7 +405,7 @@ class GuardedPipeline:
         start = time.monotonic()
         detection = bridge.run_egress(text)
 
-        context = _base_context(session, self.mode)
+        context = _base_context(session, self.mode, self.trust)
         context["response"] = {"text": text}
         context["chunk"] = {"text": text}
         context["detections"] = detection.detections
