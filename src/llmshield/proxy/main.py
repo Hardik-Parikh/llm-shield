@@ -24,6 +24,14 @@ from llmshield.engine.hitl import HITLCoordinator, HITLWaiterHub
 from llmshield.engine.pipeline import GuardedPipeline
 from llmshield.engine.policy.compiler import CompiledRuleSet
 from llmshield.engine.policy.loader import PolicyLoader
+from llmshield.engine.telemetry import message_from_evidence, telemetry_payload
+from llmshield.engine.trust import (
+    BreakerConfig,
+    BreakerHub,
+    CircuitBreaker,
+    SessionHub,
+    TrustConfig,
+)
 from llmshield.engine.types import EvaluationSession, ToolCall, Verdict
 from llmshield.engine.vault import PIIVaultHub
 from llmshield.proxy.upstream import MockUpstream
@@ -50,7 +58,8 @@ _store = JSONStore(os.environ.get("LLMSHIELD_STORE", "./llmshield_store.json"))
 _audit_hub = AuditHub()
 _hitl_waiter_hub = HITLWaiterHub()
 _vault_hub = PIIVaultHub()
-_sessions: dict[str, EvaluationSession] = {}
+_session_hub = SessionHub()
+_breaker_hub = BreakerHub()
 _policy_loaders: dict[str, PolicyLoader] = {}
 _upstream = MockUpstream()
 
@@ -71,11 +80,12 @@ def get_vault_hub() -> PIIVaultHub:
     return _vault_hub
 
 
-def _get_session(team_id: str, session_id: str) -> EvaluationSession:
-    key = f"{team_id}:{session_id}"
-    if key not in _sessions:
-        _sessions[key] = EvaluationSession(session_id=session_id, team_id=team_id)
-    return _sessions[key]
+def get_session_hub() -> SessionHub:
+    return _session_hub
+
+
+def get_breaker_hub() -> BreakerHub:
+    return _breaker_hub
 
 
 def _load_policy(team: Team) -> CompiledRuleSet:
@@ -122,9 +132,9 @@ def _human_reason(verdict: Verdict) -> str:
     """Prefer the rule's own human-facing message:<text> line (03-DATA-MODEL.md
     §4) over the first evidence entry, which may be an internal rule/class/
     doc-access trace line now that several evaluators can all contribute."""
-    for entry in verdict.evidence:
-        if entry.startswith("message:"):
-            return entry.removeprefix("message:")
+    message = message_from_evidence(verdict.evidence)
+    if message:
+        return message
     return verdict.evidence[0] if verdict.evidence else "policy violation"
 
 
@@ -147,8 +157,11 @@ def _degraded_body(verdict: Verdict, base: dict | None = None) -> dict:
     return body
 
 
-def _degraded_response(verdict: Verdict, headers: dict, base: dict | None = None) -> JSONResponse:
-    return JSONResponse(content=_degraded_body(verdict, base), headers=headers, status_code=200)
+def _newest_prompt(messages: list[dict]) -> str:
+    """The user prompt a pre-ingress decision is stamped with, so a breaker
+    lockdown trace shows what was being asked when it fired (07 §3)."""
+    content = messages[-1].get("content") if messages else ""
+    return content if isinstance(content, str) else str(content)
 
 
 # ---- SSE (04-API-SPEC.md §B1) -------------------------------------------------
@@ -234,7 +247,7 @@ async def chat_completions(
     if team.model_allowlist and model not in team.model_allowlist:
         raise HTTPException(status_code=400, detail=f"Model '{model}' is not in the allowlist")
 
-    session = _get_session(team_id, x_session_id)
+    session = _session_hub.get(team_id, x_session_id)
     session.user_role = x_llmshield_user_role
     session.user_id = x_llmshield_user_id
     session.workflow_id = _mint_or_continue_workflow(session, messages)
@@ -244,19 +257,32 @@ async def chat_completions(
     hitl = HITLCoordinator(
         store=_store, waiter_hub=_hitl_waiter_hub, timeout_seconds=governance["hitl_timeout_seconds"]
     )
+    breaker = _breaker_hub.get(team_id)
     pipeline = GuardedPipeline(
-        team_id=team_id, ruleset=ruleset, audit_hub=_audit_hub, hitl=hitl, vault_hub=_vault_hub,
+        team_id=team_id, ruleset=ruleset, audit_hub=_audit_hub, hitl=hitl,
+        vault_hub=_vault_hub, breaker=breaker,
     )
 
     headers = {"X-LLMShield-Workflow": session.workflow_id, "X-LLMShield-Mode": ruleset.mode}
 
+    def respond(body: dict, *, streamed: bool = False) -> Response:
+        """The breaker state is read at the moment of responding, not when the
+        request arrived, so a response carries the state its own decision
+        produced."""
+        headers["X-LLMShield-Breaker"] = breaker.state()
+        if streamed:
+            return StreamingResponse(_single_shot_sse(body), media_type="text/event-stream", headers=headers)
+        return JSONResponse(content=body, headers=headers)
+
+    lockdown = pipeline.check_lockdown(session, _newest_prompt(messages))
+    if lockdown is not None:
+        headers["X-LLMShield-Ingress"] = lockdown.verdict.action.value
+        return respond(_degraded_body(lockdown.verdict), streamed=stream)
+
     ingress = pipeline.screen_ingress(session, messages)
     headers["X-LLMShield-Ingress"] = ingress.verdict.action.value
     if ingress.verdict.is_blocked:
-        degraded = _degraded_body(ingress.verdict)
-        if stream:
-            return StreamingResponse(_single_shot_sse(degraded), media_type="text/event-stream", headers=headers)
-        return JSONResponse(content=degraded, headers=headers)
+        return respond(_degraded_body(ingress.verdict), streamed=stream)
 
     completion = _upstream.complete(ingress.content, tools=tools, model=model)
     choice = completion["choices"][0]
@@ -284,14 +310,13 @@ async def chat_completions(
         response_body = (
             _degraded_body(verdict, base=completion) if (verdict.is_blocked or verdict.is_held) else completion
         )
-        if stream:
-            return StreamingResponse(_single_shot_sse(response_body), media_type="text/event-stream", headers=headers)
-        return JSONResponse(content=response_body, headers=headers)
+        return respond(response_body, streamed=stream)
 
     text = choice["message"].get("content") or ""
 
     if stream:
         headers["X-LLMShield-Egress"] = "stream"
+        headers["X-LLMShield-Breaker"] = breaker.state()
         return StreamingResponse(
             _stream_text_sse(pipeline, session, completion["id"], model, text),
             media_type="text/event-stream", headers=headers,
@@ -300,10 +325,10 @@ async def chat_completions(
     egress = pipeline.screen_egress(session, text)
     headers["X-LLMShield-Egress"] = egress.verdict.action.value
     if egress.verdict.is_blocked:
-        return _degraded_response(egress.verdict, headers, base=completion)
+        return respond(_degraded_body(egress.verdict, base=completion))
 
     choice["message"]["content"] = egress.content
-    return JSONResponse(content=completion, headers=headers)
+    return respond(completion)
 
 
 # ---- HITL approvals API (04-API-SPEC.md §B3) --------------------------------
@@ -350,3 +375,40 @@ def approve_approval(team_id: str, approval_id: str, body: ApproveRequest | None
 def deny_approval(team_id: str, approval_id: str, body: DenyRequest | None = None) -> dict:
     body = body or DenyRequest()
     return _decide(team_id, approval_id, "denied", decided_by=body.decided_by, note=body.note)
+
+
+# ---- Telemetry API (04-API-SPEC.md §B3, 07-ENFORCEMENT-TRUST.md §3.1) -------
+
+
+def _configured_breaker(team_id: str) -> tuple[CircuitBreaker, TrustConfig]:
+    """Reads the team's policy the same way a request would, so telemetry
+    reports the thresholds and bands actually in force — not the defaults a
+    breaker was born with before any traffic configured it."""
+    team = _store.get_team(team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Unknown team")
+    ruleset = _load_policy(team)
+    breaker = _breaker_hub.get(team_id)
+    breaker.configure(BreakerConfig.from_resolved(ruleset.resolved))
+    return breaker, TrustConfig.from_resolved(ruleset.resolved)
+
+
+@app.get("/api/telemetry/{team_id}")
+def telemetry(team_id: str) -> dict:
+    breaker, trust = _configured_breaker(team_id)
+    return telemetry_payload(
+        team_id, breaker=breaker, sessions=_session_hub.sessions(team_id), bands=trust.bands
+    )
+
+
+@app.post("/api/telemetry/{team_id}/reset")
+def reset_telemetry(team_id: str) -> dict:
+    """Clears the breaker window, its feed and its counters. Session trust is
+    deliberately untouched: it is a per-caller reputation, not part of the
+    team's failure rate, and dropping it here would silently un-quarantine
+    every session an operator was still watching."""
+    breaker, trust = _configured_breaker(team_id)
+    breaker.reset()
+    return telemetry_payload(
+        team_id, breaker=breaker, sessions=_session_hub.sessions(team_id), bands=trust.bands
+    )

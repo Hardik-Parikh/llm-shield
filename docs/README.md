@@ -19,5 +19,6 @@ restatement of the code, which is the source of truth for *how*.
 | [0004](decisions/0004-tool-gate.md) | Tool gate: class resolution, sequences, document access | M4 |
 | [0005](decisions/0005-hitl.md) | HITL: parking a request on a human decision | M5 |
 | [0006](decisions/0006-pii-vault-and-egress.md) | PII vault and streaming egress verifier | M6 |
+| [0007](decisions/0007-trust-breaker-modes.md) | Session trust, circuit breaker, enforcement modes | M7 |
 
 New entries go at the end of the table with the next sequential number.
